@@ -8,7 +8,7 @@ use http::{Method, Request, StatusCode};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     time::timeout,
 };
@@ -161,5 +161,56 @@ async fn audited_listener_refuses_a_raw_connect_tunnel() -> Result<()> {
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
     assert_eq!(origin.accept_count(), 0);
     harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspected_websocket_waits_for_the_audit_receipt_before_the_origin_get() -> Result<()> {
+    let sink = AuditSink::new()?;
+    let settings = sink.settings.clone();
+    let policy = PolicySpec::new("inspect")
+        .rule(RuleSpec::allow(&["GET"], "https://localhost/socket").allow_websocket());
+    let mut fixture = BumpedTlsFixture::new(
+        BumpedTlsOptions::new("localhost", "inspect", policy)
+            .upstream_mode(UpstreamMode::Http1WebSocket)
+            .with_settings(move |proxy| {
+                proxy.request_audit = Some(settings);
+                proxy.connect_tunnel_max_lifetime = 30;
+            }),
+    )
+    .await?;
+    let authority = format!("localhost:{}", fixture.upstream_addr().port());
+    let request = format!(
+        "GET /socket? HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    fixture.http1_client().send(&request).await?;
+    let (_, socket) = sink.receive().await?;
+    drop(socket);
+    let response = fixture.http1_client().read_response_with_length().await?;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(fixture.request_count(), 0);
+
+    fixture.reconnect(ClientProtocols::Http1).await?;
+    fixture.http1_client().send(&request).await?;
+    let (record, socket) = sink.receive().await?;
+    assert_eq!(record["authority"], authority);
+    assert_eq!(record["raw_path_and_query"], "/socket?");
+    assert_eq!(fixture.request_count(), 0);
+    AuditSink::acknowledge(&record, socket).await?;
+    let stream = fixture.tls_stream_mut();
+    let head = timeout(Duration::from_secs(2), read_until_double_crlf(stream)).await??;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let mut first = [0; 4];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
+    assert_eq!(&first, b"\x81\x02hi");
+    stream
+        .write_all(&[0x89, 0x81, 1, 2, 3, 4, b'x' ^ 1])
+        .await?;
+    stream.flush().await?;
+    let mut pong = [0; 3];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut pong)).await??;
+    assert_eq!(&pong, b"\x8a\x01x");
+    assert_eq!(fixture.request_count(), 1);
+    fixture.shutdown().await;
     Ok(())
 }

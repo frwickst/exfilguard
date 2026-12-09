@@ -21,6 +21,7 @@ use crate::{
         forward_error::RequestTimeout,
         policy_eval::{AllowDecision, RequestLogContext},
         request::ParsedRequest,
+        request_audit::{self, AuditUnavailable},
     },
 };
 
@@ -130,6 +131,19 @@ where
     };
 
     let progress = handler.response_progress.clone();
+    let audit = request_audit::require(
+        handler.app.request_audit.as_deref(),
+        handler.parsed,
+        &decision.client,
+        context.request_id(),
+    );
+    let handshake = open(
+        handler.app,
+        handler.parsed,
+        &handler.headers,
+        binding,
+        handshake,
+    );
     let opened = tokio::select! {
         biased;
         _ = policies.changed() => {
@@ -138,12 +152,23 @@ where
                 b"policy changed during WebSocket handshake\r\n",
             ).await;
         }
-        opened = handler.request_deadline.run(
-            &progress, open(handler.app, handler.parsed, &handler.headers, binding, handshake)
-        ) => opened,
+        opened = handler.request_deadline.run(&progress, async {
+            audit.await?;
+            handshake.await
+        }) => opened,
     };
     let (mut connection, head, prefetched) = match opened {
         Ok(opened) => opened,
+        Err(error) if error.is::<AuditUnavailable>() => {
+            return reject(
+                handler,
+                log,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request_audit_unavailable",
+                b"request audit unavailable\r\n",
+            )
+            .await;
+        }
         Err(error) => {
             let (status, reason) = if error.is::<RequestTimeout>() {
                 (StatusCode::GATEWAY_TIMEOUT, "websocket_handshake_timeout")

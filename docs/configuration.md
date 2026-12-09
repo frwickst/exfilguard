@@ -788,6 +788,10 @@ Policy denials and cache hits do not go to the audit listener. HTTPS CONNECT
 inspection can still perform transport preflight; opaque CONNECT tunnels are
 denied in this mode because their URLs cannot be inspected.
 
+For an [opted-in WebSocket handshake](policies.md#websocket-handshakes-inside-inspected-tls),
+the audit acknowledgement is required before sending the origin GET. It does
+not cover WebSocket frames.
+
 ---
 
 ## Timeout Settings
