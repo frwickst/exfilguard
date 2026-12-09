@@ -135,7 +135,7 @@ where
         handler.app.request_audit.as_deref(),
         handler.parsed,
         &decision.client,
-        context.request_id(),
+        &context,
     );
     let handshake = open(
         handler.app,

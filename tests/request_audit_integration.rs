@@ -244,6 +244,7 @@ async fn inspected_websocket_waits_for_the_audit_receipt_before_the_origin_get()
     fixture.reconnect(ClientProtocols::Http1).await?;
     fixture.http1_client().send(&request).await?;
     let (record, socket) = sink.receive().await?;
+    assert_eq!(record["client_ip"], "127.0.0.1");
     assert_eq!(record["authority"], authority);
     assert_eq!(record["raw_path_and_query"], "/socket?");
     assert_eq!(fixture.request_count(), 0);
